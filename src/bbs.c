@@ -3,10 +3,65 @@
 #include "bbs_util.h"
 #include <stdbool.h>
 
+#ifdef BBS_CRYPTO_CC
+#include <Security/SecRandom.h>
+#include <Security/SecBase.h>
+static inline int bbs_get_random(void *buffer, size_t length) {
+	return SecRandomCopyBytes(kSecRandomDefault, length, buffer) == errSecSuccess ? 0 : -1;
+}
+#elif defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int bbs_get_urandom(uint8_t *buffer, size_t length) {
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	while (length > 0) {
+		ssize_t n = read(fd, buffer, length);
+		if (n > 0) {
+			buffer += n;
+			length -= (size_t) n;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			close(fd);
+			return -1;
+		}
+	}
+	close(fd);
+	return 0;
+}
+static inline int bbs_get_random(void *buffer, size_t length) {
+	uint8_t *p = buffer;
+#ifdef SYS_getrandom
+	while (length > 0) {
+		long n = syscall(SYS_getrandom, p, length, 0);
+		if (n > 0) {
+			p += n;
+			length -= (size_t) n;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else if (n < 0 && errno == ENOSYS) {
+			return bbs_get_urandom(p, length);
+		} else {
+			return -1;
+		}
+	}
+	return 0;
+#else
+	return bbs_get_urandom(p, length);
+#endif
+}
+#else
 /* This function should be availale in <unistd.h> on POSIX systems. We declare
  * it here to allow simple linking when <unistd.h> is not available, or for when
  * _some_ vendor decides to place it in another header. */
 int getentropy(void *buffer, size_t length);
+static inline int bbs_get_random(void *buffer, size_t length) {
+	return getentropy(buffer, length);
+}
+#endif
 
 /* Helper */
 static inline void ep_mult_scalar(blst_p1 *out, const blst_p1 *p, const blst_scalar *s, size_t _ignored) {
@@ -24,7 +79,7 @@ bbs_keygen_full (
 	static uint8_t seed[32];
 
 	// Gather randomness
-	if(getentropy(seed, 32)) return BBS_ERROR;
+	if(bbs_get_random(seed, 32)) return BBS_ERROR;
 	// Generate the secret key (cannot fail)
 	bbs_keygen (cipher_suite, sk, BBS_CMSG(seed), BBS_LSMSG(""), cipher_suite->default_key_dst);
 	// Generate the public key (unlikely to fail)
@@ -706,7 +761,7 @@ bbs_proof_gen (
 	// hash_to_scalar, but we might want to exchange that for
 	// something faster later on.
 	uint8_t seed[32];
-	if(getentropy(seed, sizeof(seed))) return BBS_ERROR;
+	if(bbs_get_random(seed, sizeof(seed))) return BBS_ERROR;
 
 	return __bbs_proof_gen_deterministic(cipher_suite, pk, signature, proof,
 			header, presentation_header, disclosed_indexes,
